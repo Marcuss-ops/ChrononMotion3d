@@ -88,6 +88,9 @@ namespace chrononmotion::motion {
                                                std::span<const RigControllerValue> controls = {}) const;
         [[nodiscard]] BakedRigProgram bake(int firstFrame, int lastFrame, float fps) const;
     private:
+        [[nodiscard]] RigProgramFrame evaluateWithSignature(
+            int frame, float fps, std::span<const RigControllerValue> controls,
+            std::uint64_t* outSignature) const;
         RigProgram program_;
         RigEvaluator rig_, raw_;
         RigDriverEvaluator drivers_;

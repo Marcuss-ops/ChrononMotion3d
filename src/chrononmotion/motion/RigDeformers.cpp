@@ -127,23 +127,34 @@ namespace chrononmotion::motion {
         }
     }
     std::vector<Vector3> DeformerStack::evaluate(std::span<const Vector3> source) const {
+        return evaluate(source, {});
+    }
+    std::vector<Vector3> DeformerStack::evaluate(std::span<const Vector3> source,
+                                                  std::span<const float> amounts) const {
         validatePoints(source);
+        if (!amounts.empty() && amounts.size() != operators.size())
+            throw std::invalid_argument("DeformerStack: amount topology mismatch");
         if (operators.size() > 256 || (!source.empty() && operators.size() > budget * 16 / source.size()))
             throw std::invalid_argument("DeformerStack: work budget exceeded");
         std::size_t workPerVertex = 0;
-        for (const auto& op : operators) {
+        for (std::size_t opIndex = 0; opIndex < operators.size(); ++opIndex) {
+            const auto& op = operators[opIndex];
             validate(op);
             workPerVertex += op.kind == RigDeformerKind::PinWarp ? std::max<std::size_t>(1, op.pins.size()) : 1;
         }
         if (!source.empty() && workPerVertex > budget * 16 / source.size())
             throw std::invalid_argument("DeformerStack: pin work budget exceeded");
         std::vector<Vector3> result(source.begin(), source.end());
-        for (const auto& op : operators) {
-            if (op.amount == 0.f) continue;
+        for (std::size_t opIndex = 0; opIndex < operators.size(); ++opIndex) {
+            const auto& op = operators[opIndex];
+            const float amount = amounts.empty() ? op.amount : amounts[opIndex];
+            if (!std::isfinite(amount) || amount < 0.f || amount > 1.f)
+                throw std::invalid_argument("DeformerStack: amount invalid");
+            if (amount == 0.f) continue;
             for (auto& point : result) {
                 const Vector3 desired = deform(point, op);
-                if (op.amount == 1.f) point = desired;
-                else point.lerpVectors(point, desired, op.amount);
+                if (amount == 1.f) point = desired;
+                else point.lerpVectors(point, desired, amount);
                 if (!math::isFinite(point)) throw std::invalid_argument("DeformerStack: nonfinite result");
             }
         }
@@ -207,18 +218,29 @@ namespace chrononmotion::motion {
         return result;
     }
     std::vector<Vector3> mixRigMorphs(std::span<const Vector3> base, std::span<const RigMorphTarget> targets) {
+        return mixRigMorphs(base, targets, {});
+    }
+    std::vector<Vector3> mixRigMorphs(std::span<const Vector3> base,
+                                     std::span<const RigMorphTarget> targets,
+                                     std::span<const float> weights) {
         validatePoints(base);
+        if (!weights.empty() && weights.size() != targets.size())
+            throw std::invalid_argument("RigMorph: weight topology mismatch");
         if (targets.size() > 256 || (!base.empty() && targets.size() > budget * 16 / base.size()))
             throw std::invalid_argument("RigMorph: work budget exceeded");
-        for (const auto& target : targets) {
-            if (target.positions.size() != base.size() || !std::isfinite(target.weight) || target.weight < 0.f || target.weight > 1.f)
+        for (std::size_t targetIndex = 0; targetIndex < targets.size(); ++targetIndex) {
+            const auto& target = targets[targetIndex];
+            const float weight = weights.empty() ? target.weight : weights[targetIndex];
+            if (target.positions.size() != base.size() || !std::isfinite(weight) || weight < 0.f || weight > 1.f)
                 throw std::invalid_argument("RigMorph: topology or weight invalid");
             validatePoints(target.positions);
         }
         std::vector<Vector3> result(base.begin(), base.end());
-        for (const auto& target : targets) {
-            if (target.weight == 0.f) continue;
-            for (std::size_t i = 0; i < base.size(); ++i) result[i].addScaledVector(target.positions[i] - base[i], target.weight);
+        for (std::size_t targetIndex = 0; targetIndex < targets.size(); ++targetIndex) {
+            const auto& target = targets[targetIndex];
+            const float weight = weights.empty() ? target.weight : weights[targetIndex];
+            if (weight == 0.f) continue;
+            for (std::size_t i = 0; i < base.size(); ++i) result[i].addScaledVector(target.positions[i] - base[i], weight);
         }
         validatePoints(result);
         return result;
@@ -226,6 +248,13 @@ namespace chrononmotion::motion {
 
     std::vector<Vector3> mixRigMorphNormals(std::span<const Vector3> base,
                                              std::span<const RigMorphTarget> targets) {
+        return mixRigMorphNormals(base, targets, {});
+    }
+    std::vector<Vector3> mixRigMorphNormals(std::span<const Vector3> base,
+                                             std::span<const RigMorphTarget> targets,
+                                             std::span<const float> weights) {
+        if (!weights.empty() && weights.size() != targets.size())
+            throw std::invalid_argument("RigMorph: normal weight topology mismatch");
         validatePoints(base);
         if (base.empty()) {
             for (const auto& target : targets)
@@ -233,15 +262,17 @@ namespace chrononmotion::motion {
             return {};
         }
         std::vector<Vector3> result(base.begin(), base.end());
-        for (const auto& target : targets) {
+        for (std::size_t targetIndex = 0; targetIndex < targets.size(); ++targetIndex) {
+            const auto& target = targets[targetIndex];
+            const float weight = weights.empty() ? target.weight : weights[targetIndex];
             if (target.normals.empty()) continue;
-            if (target.normals.size() != base.size() || !std::isfinite(target.weight) ||
-                target.weight < 0.f || target.weight > 1.f)
+            if (target.normals.size() != base.size() || !std::isfinite(weight) ||
+                weight < 0.f || weight > 1.f)
                 throw std::invalid_argument("RigMorph: normal topology or weight invalid");
             validatePoints(target.normals);
-            if (target.weight == 0.f) continue;
+            if (weight == 0.f) continue;
             for (std::size_t i = 0; i < base.size(); ++i)
-                result[i].addScaledVector(target.normals[i] - base[i], target.weight);
+                result[i].addScaledVector(target.normals[i] - base[i], weight);
         }
         for (auto& normal : result) {
             if (normal.lengthSq() > 1e-12f) normal.normalize();

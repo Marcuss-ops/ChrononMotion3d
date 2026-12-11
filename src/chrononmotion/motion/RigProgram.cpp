@@ -215,6 +215,12 @@ namespace chrononmotion::motion {
     }
 
     RigProgramFrame RigProgramEvaluator::evaluate(int frame, float fps, std::span<const RigControllerValue> controls) const {
+        return evaluateWithSignature(frame, fps, controls, nullptr);
+    }
+
+    RigProgramFrame RigProgramEvaluator::evaluateWithSignature(
+        int frame, float fps, std::span<const RigControllerValue> controls,
+        std::uint64_t* outSignature) const {
         if (frame < 0 || !std::isfinite(fps) || fps <= 0.f)
             throw std::invalid_argument("RigProgram: invalid frame time");
         const float seconds = static_cast<float>(frame) / fps;
@@ -231,17 +237,29 @@ namespace chrononmotion::motion {
         pose = drivers_.evaluate(seconds, controls, pose);
         auto layers = program_.poses;
         auto ik = program_.ik;
-        auto geometry = program_.geometry;
-        for (auto& binding : geometry) for (std::size_t i = 0; i < binding.morphTracks.size(); ++i)
-            if (!binding.morphTracks[i].empty()) binding.morphs[i].weight = binding.morphTracks[i].sample(seconds);
+        std::vector<std::vector<float>> morphWeights(program_.geometry.size());
+        std::vector<std::vector<float>> deformerAmounts(program_.geometry.size());
+        for (std::size_t geometryIndex = 0; geometryIndex < program_.geometry.size(); ++geometryIndex) {
+            const auto& binding = program_.geometry[geometryIndex];
+            auto& weights = morphWeights[geometryIndex];
+            weights.reserve(binding.morphs.size());
+            for (std::size_t i = 0; i < binding.morphs.size(); ++i) {
+                const float weight = i < binding.morphTracks.size() && !binding.morphTracks[i].empty()
+                    ? binding.morphTracks[i].sample(seconds) : binding.morphs[i].weight;
+                weights.push_back(weight);
+            }
+            auto& amounts = deformerAmounts[geometryIndex];
+            amounts.reserve(binding.deformers.operators.size());
+            for (const auto& op : binding.deformers.operators) amounts.push_back(op.amount);
+        }
         std::vector<RigConstraintWeight> constraintWeights;
         for (const auto& binding : weights_) {
             const float weight = std::clamp(pose[binding.source].local.position.x, 0.f, 1.f);
             switch (binding.kind) {
                 case RigWeightKind::IK: ik[binding.target].chain.amount = weight; break;
                 case RigWeightKind::Pose: layers[binding.target].weight = weight; break;
-                case RigWeightKind::Deformer: geometry[binding.target].deformers.operators[binding.component].amount = weight; break;
-                case RigWeightKind::Morph: geometry[binding.target].morphs[binding.component].weight = weight; break;
+                case RigWeightKind::Deformer: deformerAmounts[binding.target][binding.component] = weight; break;
+                case RigWeightKind::Morph: morphWeights[binding.target][binding.component] = weight; break;
                 case RigWeightKind::Constraint:
                     constraintWeights.push_back({raw_.nodes()[binding.target].id, binding.component, weight});
                     break;
@@ -270,12 +288,14 @@ namespace chrononmotion::motion {
                 pose[secondaryNodes_[sample][i]].local = program_.secondary[sample][i].local;
             output.pose = raw_.evaluateFK(pose);
         }
-        for (const auto& binding : geometry) {
-            auto positions = mixRigMorphs(binding.source, binding.morphs);
-            positions = binding.deformers.evaluate(positions);
+        for (std::size_t geometryIndex = 0; geometryIndex < program_.geometry.size(); ++geometryIndex) {
+            const auto& binding = program_.geometry[geometryIndex];
+            auto positions = mixRigMorphs(binding.source, binding.morphs, morphWeights[geometryIndex]);
+            positions = binding.deformers.evaluate(positions, deformerAmounts[geometryIndex]);
             if (!binding.skin.empty()) positions = skinRigGeometry(raw_, output.pose, positions, binding.skin, binding.inverseBinds);
             else if (binding.rigidNode) for (auto& point : positions) point = output.pose.localToWorld(binding.rigidNode, point);
-            auto normals = mixRigMorphNormals(binding.sourceNormals, binding.morphs);
+            auto normals = mixRigMorphNormals(binding.sourceNormals, binding.morphs,
+                                              morphWeights[geometryIndex]);
             if (!normals.empty()) {
                 if (!binding.deformers.operators.empty())
                     throw std::invalid_argument("RigProgram: normal attributes with nonlinear deformers are unsupported");
@@ -289,7 +309,8 @@ namespace chrononmotion::motion {
             }
             output.geometry.push_back({binding.id, std::move(positions), std::move(normals)});
         }
-        (void) rigFrameSignature(output); // Finite final pose/geometry gate.
+        const auto signature = rigFrameSignature(output); // Also validates every emitted float.
+        if (outSignature != nullptr) *outSignature = signature;
         return output;
     }
 
@@ -305,9 +326,11 @@ namespace chrononmotion::motion {
         Hash signature;
         signature.integer(firstFrame); signature.integer(lastFrame); signature.number(fps);
         for (std::uint64_t offset = 0; offset < count; ++offset) {
-            result.frames.push_back(evaluate(firstFrame + static_cast<int>(offset), fps));
+            std::uint64_t frameSignature = 0;
+            result.frames.push_back(evaluateWithSignature(
+                firstFrame + static_cast<int>(offset), fps, {}, &frameSignature));
             poses.push_back(locals(result.frames.back().pose));
-            signature.integer(rigFrameSignature(result.frames.back()));
+            signature.integer(frameSignature);
         }
         result.transforms = raw_.bake(poses, firstFrame, fps);
         for (const auto& node : result.transforms.nodes) {

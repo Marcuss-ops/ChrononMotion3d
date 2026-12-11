@@ -39,6 +39,8 @@ namespace chrononmotion::motion {
     public:
         std::vector<RigDeformer> operators{};
         [[nodiscard]] std::vector<Vector3> evaluate(std::span<const Vector3> source) const;
+        [[nodiscard]] std::vector<Vector3> evaluate(std::span<const Vector3> source,
+                                                    std::span<const float> amounts) const;
     };
     struct RigSkinMatrixBinding { RigNodeId joint{0}; Matrix4 inverseBind{}; };
     struct RigSkinVertex {
@@ -58,6 +60,9 @@ namespace chrononmotion::motion {
     };
     [[nodiscard]] std::vector<Vector3> mixRigMorphNormals(std::span<const Vector3> base,
                                                            std::span<const RigMorphTarget> targets);
+    [[nodiscard]] std::vector<Vector3> mixRigMorphNormals(std::span<const Vector3> base,
+                                                           std::span<const RigMorphTarget> targets,
+                                                           std::span<const float> weights);
     [[nodiscard]] std::vector<Vector3> skinRigNormals(const RigEvaluator& rig,
                                                        const RigEvaluation& pose,
                                                        std::span<const Vector3> sourceNormals,
@@ -65,5 +70,8 @@ namespace chrononmotion::motion {
                                                        std::span<const RigSkinMatrixBinding> inverseBinds = {});
     [[nodiscard]] std::vector<Vector3> mixRigMorphs(std::span<const Vector3> base,
                                                   std::span<const RigMorphTarget> targets);
+    [[nodiscard]] std::vector<Vector3> mixRigMorphs(std::span<const Vector3> base,
+                                                  std::span<const RigMorphTarget> targets,
+                                                  std::span<const float> weights);
 }
 #endif
