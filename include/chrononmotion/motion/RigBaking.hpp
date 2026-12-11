@@ -5,6 +5,8 @@
 #include "chrononmotion/motion/RigDrivers.hpp"
 #include "chrononmotion/motion/RigDeformers.hpp"
 
+#include <memory>
+
 namespace chrononmotion::motion {
     struct RigSpaceSwitchPoint {
         float seconds{0.f};
@@ -79,7 +81,15 @@ namespace chrononmotion::motion {
     struct BakedRigProgram {
         BakedRig transforms{};
         std::vector<RigProgramFrame> frames{};
-        std::uint64_t signature{0}; // FNV-1a of explicit float bits, IDs, counts and all channels
+        // FNV-1a of every output value, so a repeated bake can be compared
+        // bit-for-bit without re-evaluating any frame.
+        std::uint64_t signature{0};
+        // FNV-1a of every input that can change the bake (program, range, fps).
+        std::uint64_t inputFingerprint{0};
+    };
+    struct RigBakeCacheStats {
+        std::uint64_t hits{0};
+        std::uint64_t misses{0};
     };
     class RigProgramEvaluator {
     public:
@@ -87,10 +97,22 @@ namespace chrononmotion::motion {
         [[nodiscard]] RigProgramFrame evaluate(int frame, float fps,
                                                std::span<const RigControllerValue> controls = {}) const;
         [[nodiscard]] BakedRigProgram bake(int firstFrame, int lastFrame, float fps) const;
+        // Cache-aware variant. The returned bake is immutable and shared: a
+        // repeated call with the same input fingerprint evaluates no frame.
+        [[nodiscard]] std::shared_ptr<const BakedRigProgram> bakeShared(
+                int firstFrame, int lastFrame, float fps) const;
+        [[nodiscard]] std::uint64_t bakeInputFingerprint(
+                int firstFrame, int lastFrame, float fps) const;
+        [[nodiscard]] RigBakeCacheStats bakeCacheStats() const;
+        void clearBakeCache() const;
+
     private:
+        struct BakeCacheState;
         [[nodiscard]] RigProgramFrame evaluateWithSignature(
             int frame, float fps, std::span<const RigControllerValue> controls,
             std::uint64_t* outSignature) const;
+        [[nodiscard]] BakedRigProgram bakeUncached(
+                int firstFrame, int lastFrame, float fps) const;
         RigProgram program_;
         RigEvaluator rig_, raw_;
         RigDriverEvaluator drivers_;
@@ -98,8 +120,15 @@ namespace chrononmotion::motion {
         struct ResolvedWeight { std::size_t source{0}, target{0}; RigWeightKind kind{}; unsigned component{0}; };
         std::vector<ResolvedWeight> weights_{};
         std::vector<std::vector<std::size_t>> secondaryNodes_{};
+        mutable std::shared_ptr<BakeCacheState> bakeCache_;
     };
     [[nodiscard]] std::uint64_t rigFrameSignature(const RigProgramFrame& frame);
+    // Stable identity of every input that can change RigProgramEvaluator::bake().
+    // It hashes the complete program (graph, constraints, drivers, animation,
+    // spaces, poses, IK, geometry, deformers, weights, secondary samples) plus
+    // the inclusive frame range and fps.
+    [[nodiscard]] std::uint64_t rigProgramInputFingerprint(
+            const RigProgram& program, int firstFrame, int lastFrame, float fps);
 
     struct RigSecondaryMotion {
         std::vector<RigNodeId> joints{};

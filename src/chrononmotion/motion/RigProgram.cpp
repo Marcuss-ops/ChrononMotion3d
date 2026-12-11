@@ -1,15 +1,28 @@
-#include "chrononmotion/motion/RigBaking.hpp"
+#include "chrononmotion/extras/curves/CatmullRomCurve3.hpp"
+#include "chrononmotion/extras/curves/CubicBezierCurve3.hpp"
+#include "chrononmotion/extras/curves/LineCurve.hpp"
+#include "chrononmotion/extras/curves/QuadraticBezierCurve3.hpp"
 #include "chrononmotion/math/Matrix3.hpp"
+#include "chrononmotion/motion/RigBaking.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
-#include <limits>
 
 namespace chrononmotion::motion {
+    struct RigProgramEvaluator::BakeCacheState {
+        std::mutex mutex{};
+        std::shared_ptr<const BakedRigProgram> result{};
+        std::uint64_t fingerprint{0};
+        std::uint64_t hits{0};
+        std::uint64_t misses{0};
+    };
     namespace {
         constexpr std::size_t sampleBudget = 1000000;
         template<class T> std::size_t findId(const std::vector<T>& values, std::uint32_t id) {
@@ -77,6 +90,273 @@ namespace chrononmotion::motion {
                     }
                 }
             }
+            void boolean(bool value) { integer(value ? 1 : 0); }
+            template<class T, class F>
+            void idOrdered(const std::vector<T>& values, F&& emit) {
+                std::vector<std::size_t> order(values.size());
+                for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+                std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                    return values[a].id < values[b].id;
+                });
+                integer(values.size());
+                for (const auto index : order) emit(values[index]);
+            }
+            void matrix(const Matrix4& m) {
+                for (const float value : m.elements) number(value);
+            }
+            void path(const std::shared_ptr<MotionPath>& p) {
+                if (!p) {
+                    integer(0);
+                    return;
+                }
+                integer(1);
+                boolean(p->closed());
+                const auto& curve = p->curve();
+                if (const auto* line = dynamic_cast<const LineCurve3*>(&curve)) {
+                    integer(1);
+                    vector(line->v1);
+                    vector(line->v2);
+                    return;
+                }
+                if (const auto* cubic = dynamic_cast<const CubicBezierCurve3*>(&curve)) {
+                    integer(2);
+                    vector(cubic->v0);
+                    vector(cubic->v1);
+                    vector(cubic->v2);
+                    vector(cubic->v3);
+                    return;
+                }
+                if (const auto* quadratic = dynamic_cast<const QuadraticBezierCurve3*>(&curve)) {
+                    integer(3);
+                    vector(quadratic->v0);
+                    vector(quadratic->v1);
+                    vector(quadratic->v2);
+                    return;
+                }
+                if (const auto* catmull = dynamic_cast<const CatmullRomCurve3*>(&curve)) {
+                    integer(4);
+                    integer(catmull->points.size());
+                    for (const auto& point : catmull->points) vector(point);
+                    boolean(catmull->closed);
+                    integer(static_cast<std::uint64_t>(catmull->curveType));
+                    number(catmull->tension);
+                    return;
+                }
+                // A custom Curve3 has no introspectable control points. Sample it
+                // deterministically instead of trusting a pointer address.
+                integer(5);
+                for (unsigned i = 0; i <= 64; ++i) {
+                    Vector3 point;
+                    curve.getPoint(static_cast<float>(i) / 64.f, point);
+                    vector(point);
+                }
+            }
+            void constraint(const ConstraintSpec& c) {
+                integer(static_cast<std::uint64_t>(c.kind));
+                integer(c.targetId);
+                path(c.path);
+                vector(c.axis);
+                number(c.distance);
+                number(c.amount);
+                number(c.progress);
+                boolean(c.orientToPath);
+                vector(c.minimum);
+                vector(c.maximum);
+                number(c.restLength);
+                number(c.damping);
+                number(c.roll);
+                vector(c.surfaceNormal);
+                vector(c.surfaceOffset);
+                if (c.amountTrack) {
+                    integer(1);
+                    track(*c.amountTrack);
+                } else
+                    integer(0);
+            }
+            void node(const RigNode& n) {
+                integer(n.id);
+                integer(n.parent);
+                integer(static_cast<std::uint64_t>(n.kind));
+                transform(n.bind);
+                transform(n.rest);
+                number(n.length);
+                vector(n.primaryAxis);
+                integer(n.dependencies.size());
+                for (const auto id : n.dependencies) integer(id);
+                integer(n.layerId);
+                integer(n.constraints.size());
+                for (const auto& c : n.constraints) constraint(c);
+            }
+            void deformer(const RigDeformer& d) {
+                integer(static_cast<std::uint64_t>(d.kind));
+                number(d.amount);
+                number(d.strength);
+                number(d.wavelength);
+                number(d.phase);
+                vector(d.origin);
+                integer(d.seed);
+                integer(d.lattice.columns);
+                integer(d.lattice.rows);
+                vector(d.lattice.minimum);
+                vector(d.lattice.maximum);
+                integer(d.lattice.offsets.size());
+                for (const auto& offset : d.lattice.offsets) vector(offset);
+                integer(d.pins.size());
+                for (const auto& pin : d.pins) {
+                    integer(static_cast<std::uint64_t>(pin.kind));
+                    vector(pin.rest);
+                    vector(pin.target);
+                    quaternion(pin.rotation);
+                    vector(pin.scale);
+                    number(pin.radius);
+                    number(pin.weight);
+                }
+                path(d.path);
+            }
+            void geometry(const RigGeometryBinding& g) {
+                integer(g.id);
+                integer(g.rigidNode);
+                integer(g.source.size());
+                for (const auto& point : g.source) vector(point);
+                integer(g.sourceNormals.size());
+                for (const auto& normal : g.sourceNormals) vector(normal);
+                integer(g.morphs.size());
+                for (const auto& morph : g.morphs) {
+                    number(morph.weight);
+                    integer(morph.positions.size());
+                    for (const auto& position : morph.positions) vector(position);
+                    integer(morph.normals.size());
+                    for (const auto& normal : morph.normals) vector(normal);
+                }
+                integer(g.morphTracks.size());
+                for (const auto& t : g.morphTracks) track(t);
+                integer(g.skin.size());
+                for (const auto& vertex : g.skin) {
+                    for (const auto joint : vertex.joints) integer(joint);
+                    for (const auto weight : vertex.weights) number(weight);
+                }
+                integer(g.inverseBinds.size());
+                for (const auto& bind : g.inverseBinds) {
+                    integer(bind.joint);
+                    matrix(bind.inverseBind);
+                }
+                integer(g.indices.size());
+                for (const auto index : g.indices) integer(index);
+                integer(g.deformers.operators.size());
+                for (const auto& op : g.deformers.operators) deformer(op);
+            }
+            void pose(const RigPose& p) {
+                integer(p.size());
+                for (const auto& value : p) {
+                    integer(value.id);
+                    transform(value.local);
+                }
+            }
+            void program(const RigProgram& p) {
+                integer(p.graph.nodes.size());
+                for (const auto& n : p.graph.nodes) node(n);
+
+                integer(p.drivers.controllers.size());
+                for (const auto& c : p.drivers.controllers) {
+                    integer(c.id);
+                    integer(static_cast<std::uint64_t>(c.kind));
+                    vector(c.neutral);
+                    vector(c.minimum);
+                    vector(c.maximum);
+                }
+                integer(p.drivers.nodes.size());
+                for (const auto& d : p.drivers.nodes) {
+                    integer(d.id);
+                    integer(static_cast<std::uint64_t>(d.kind));
+                    integer(d.inputs[0]);
+                    integer(d.inputs[1]);
+                    integer(d.controller);
+                    integer(d.component);
+                    integer(d.first);
+                    integer(d.second);
+                    number(d.value);
+                    number(d.inMin);
+                    number(d.inMax);
+                    number(d.outMin);
+                    number(d.outMax);
+                    integer(d.seed);
+                    track(d.track);
+                }
+                integer(p.drivers.outputs.size());
+                for (const auto& o : p.drivers.outputs) {
+                    integer(o.driver);
+                    integer(o.target);
+                    integer(static_cast<std::uint64_t>(o.property));
+                    integer(o.component);
+                }
+
+                idOrdered(p.animation, [&](const RigAnimatedNode& a) {
+                    integer(a.id);
+                    track(a.tracks.position);
+                    track(a.tracks.anchor);
+                    track(a.tracks.rotation);
+                    track(a.tracks.scale);
+                    track(a.tracks.orientation);
+                    track(a.tracks.opacity);
+                });
+
+                integer(p.spaces.size());
+                for (const auto& s : p.spaces) {
+                    integer(s.node);
+                    integer(s.spaces.size());
+                    for (const auto id : s.spaces) integer(id);
+                    integer(s.switches.size());
+                    for (const auto& point : s.switches) {
+                        number(point.seconds);
+                        integer(point.activeSpace);
+                    }
+                    boolean(s.preserveWorldTransform);
+                }
+
+                integer(p.poses.size());
+                for (const auto& layer : p.poses) {
+                    pose(layer.pose);
+                    integer(static_cast<std::uint64_t>(layer.mode));
+                    number(layer.weight);
+                    integer(layer.mask.size());
+                    for (const auto id : layer.mask) integer(id);
+                }
+
+                idOrdered(p.ik, [&](const RigScheduledIK& ik) {
+                    integer(ik.id);
+                    integer(ik.chain.joints.size());
+                    for (const auto id : ik.chain.joints) integer(id);
+                    vector(ik.chain.target);
+                    vector(ik.chain.pole);
+                    number(ik.chain.amount);
+                    integer(ik.chain.iterations);
+                    number(ik.chain.tolerance);
+                    integer(static_cast<std::uint64_t>(ik.chain.solver));
+                    number(ik.chain.twist);
+                    number(ik.chain.minMidAngle);
+                    number(ik.chain.maxMidAngle);
+                    integer(ik.targetNode);
+                    integer(ik.poleNode);
+                    track(ik.target);
+                    track(ik.pole);
+                    track(ik.amount);
+                });
+
+                idOrdered(p.geometry, [&](const RigGeometryBinding& g) { geometry(g); });
+
+                integer(p.weights.size());
+                for (const auto& w : p.weights) {
+                    integer(w.source);
+                    integer(static_cast<std::uint64_t>(w.kind));
+                    integer(w.target);
+                    integer(w.component);
+                }
+
+                integer(p.secondaryFirstFrame);
+                number(p.secondaryFps);
+                integer(p.secondary.size());
+                for (const auto& sample : p.secondary) pose(sample);
+            }
         };
     }
     std::uint64_t rigFrameSignature(const RigProgramFrame& frame) {
@@ -98,8 +378,19 @@ namespace chrononmotion::motion {
         return hash.value;
     }
 
+    std::uint64_t rigProgramInputFingerprint(const RigProgram& program,
+                                             int firstFrame, int lastFrame, float fps) {
+        Hash hash;
+        hash.integer(static_cast<std::uint64_t>(firstFrame));
+        hash.integer(static_cast<std::uint64_t>(lastFrame));
+        hash.number(fps);
+        hash.program(program);
+        return hash.value;
+    }
+
     RigProgramEvaluator::RigProgramEvaluator(const RigProgram& program)
-        : program_(program), rig_(program.graph.compile()), raw_(rig_.withoutConstraints()), drivers_(raw_, program.drivers) {
+        : program_(program), rig_(program.graph.compile()), raw_(rig_.withoutConstraints()),
+          drivers_(raw_, program.drivers), bakeCache_(std::make_shared<BakeCacheState>()) {
         if (program_.ik.size() > 256 || program_.geometry.size() > 10000 || program_.weights.size() > 10000 ||
             program_.poses.size() > 1024 || program_.animation.size() > raw_.nodes().size())
             throw std::invalid_argument("RigProgram: operator budget exceeded");
@@ -314,13 +605,8 @@ namespace chrononmotion::motion {
         return output;
     }
 
-    BakedRigProgram RigProgramEvaluator::bake(int firstFrame, int lastFrame, float fps) const {
-        if (firstFrame < 0 || lastFrame < firstFrame || !std::isfinite(fps) || fps <= 0.f)
-            throw std::invalid_argument("RigProgram: invalid bake range");
+    BakedRigProgram RigProgramEvaluator::bakeUncached(int firstFrame, int lastFrame, float fps) const {
         const auto count = static_cast<std::uint64_t>(lastFrame) - firstFrame + 1;
-        std::size_t samples = raw_.nodes().size();
-        for (const auto& geometry : program_.geometry) samples += geometry.source.size();
-        if (count > sampleBudget / std::max<std::size_t>(1, samples) || lastFrame == std::numeric_limits<int>::max()) throw std::invalid_argument("RigProgram: bake sample budget exceeded");
         BakedRigProgram result;
         std::vector<RigPose> poses;
         Hash signature;
@@ -340,5 +626,54 @@ namespace chrononmotion::motion {
         }
         result.signature = signature.value;
         return result;
+    }
+
+    std::shared_ptr<const BakedRigProgram> RigProgramEvaluator::bakeShared(
+            int firstFrame, int lastFrame, float fps) const {
+        if (firstFrame < 0 || lastFrame < firstFrame || !std::isfinite(fps) || fps <= 0.f)
+            throw std::invalid_argument("RigProgram: invalid bake range");
+        const auto count = static_cast<std::uint64_t>(lastFrame) - firstFrame + 1;
+        std::size_t samples = raw_.nodes().size();
+        for (const auto& geometry : program_.geometry) samples += geometry.source.size();
+        if (count > sampleBudget / std::max<std::size_t>(1, samples) ||
+            lastFrame == std::numeric_limits<int>::max())
+            throw std::invalid_argument("RigProgram: bake sample budget exceeded");
+        const auto fingerprint = rigProgramInputFingerprint(program_, firstFrame, lastFrame, fps);
+        auto& cache = *bakeCache_;
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.result && cache.fingerprint == fingerprint) {
+            ++cache.hits;
+            return cache.result;
+        }
+        ++cache.misses;
+        auto result = std::make_shared<BakedRigProgram>(bakeUncached(firstFrame, lastFrame, fps));
+        result->inputFingerprint = fingerprint;
+        cache.result = result;
+        cache.fingerprint = fingerprint;
+        return result;
+    }
+
+    BakedRigProgram RigProgramEvaluator::bake(int firstFrame, int lastFrame, float fps) const {
+        return *bakeShared(firstFrame, lastFrame, fps);
+    }
+
+    std::uint64_t RigProgramEvaluator::bakeInputFingerprint(
+            int firstFrame, int lastFrame, float fps) const {
+        return rigProgramInputFingerprint(program_, firstFrame, lastFrame, fps);
+    }
+
+    RigBakeCacheStats RigProgramEvaluator::bakeCacheStats() const {
+        auto& cache = *bakeCache_;
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        return {cache.hits, cache.misses};
+    }
+
+    void RigProgramEvaluator::clearBakeCache() const {
+        auto& cache = *bakeCache_;
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        cache.result.reset();
+        cache.fingerprint = 0;
+        cache.hits = 0;
+        cache.misses = 0;
     }
 }

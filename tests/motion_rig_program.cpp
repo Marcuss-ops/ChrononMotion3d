@@ -1,7 +1,9 @@
 #include "motion_check.hpp"
 #include "chrononmotion/motion/Motion.hpp"
 
+#include <algorithm>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 
 using namespace chrononmotion;
@@ -93,6 +95,69 @@ int main() {
     changed = first.frames[197]; changed.pose.local[0].opacity = .5f;
     check(rigFrameSignature(changed) != direct, "nonposition transform channels participate in signature");
     checkNear(first.frames.back().pose.localToWorld(3, {}), {2.f, 0.f, 0.f}, 1e-5f, "returns neutral at 10 seconds");
+
+    section("TestRigProgramPreBakeFingerprintAndCache");
+    // `program` was cleared above to prove the evaluator snapshot is independent;
+    // use a pristine copy for the fingerprint contract.
+    auto fingerprintProgram = makeProgram();
+    const auto input = rigProgramInputFingerprint(fingerprintProgram, 0, 300, 30.f);
+    check(input != 0 && input == rigProgramInputFingerprint(fingerprintProgram, 0, 300, 30.f),
+          "input fingerprint is deterministic");
+    check(input == evaluator.bakeInputFingerprint(0, 300, 30.f),
+          "member fingerprint matches the free function");
+    evaluator.clearBakeCache();
+    auto stats = evaluator.bakeCacheStats();
+    check(stats.hits == 0 && stats.misses == 0, "cache starts cold after clear");
+    const auto cachedFirst = evaluator.bakeShared(0, 300, 30.f);
+    stats = evaluator.bakeCacheStats();
+    check(cachedFirst && stats.misses == 1 && stats.hits == 0, "first bake is a cache miss");
+    check(cachedFirst->inputFingerprint == input, "bake records the input fingerprint");
+    check(cachedFirst->signature == first.signature, "cached bake keeps the exact output signature");
+    const auto cachedSecond = evaluator.bakeShared(0, 300, 30.f);
+    stats = evaluator.bakeCacheStats();
+    check(stats.misses == 1 && stats.hits == 1, "identical bake is served from cache");
+    check(cachedFirst.get() == cachedSecond.get(), "cache returns the same baked object");
+    check(cachedFirst->signature == cachedSecond->signature, "cache preserves the signature bit-for-bit");
+    const auto shorter = evaluator.bakeShared(0, 299, 30.f);
+    stats = evaluator.bakeCacheStats();
+    check(stats.misses == 2 && stats.hits == 1, "different range is a cache miss");
+    check(shorter->inputFingerprint != input, "range participates in the input fingerprint");
+    const auto viaBake = evaluator.bake(0, 299, 30.f);
+    stats = evaluator.bakeCacheStats();
+    check(stats.hits == 2 && viaBake.inputFingerprint == shorter->inputFingerprint,
+          "bake() reuses the same shared cache entry");
+    const auto differs = [&](auto mutate) {
+        auto copy = fingerprintProgram;
+        mutate(copy);
+        return rigProgramInputFingerprint(copy, 0, 300, 30.f) != input;
+    };
+    check(differs([](RigProgram& p) { p.graph.nodes[0].rest.position.x += .25f; }), "graph rest participates");
+    check(differs([](RigProgram& p) { p.graph.nodes[6].constraints[0].amount += .25f; }), "constraints participate");
+    check(differs([](RigProgram& p) { p.drivers.controllers[0].maximum.x += .25f; }), "driver controllers participate");
+    check(differs([](RigProgram& p) { p.drivers.nodes[0].track.keys()[0].value += .25f; }), "driver tracks participate");
+    check(differs([](RigProgram& p) { p.animation[0].tracks.position.keys()[0].value.x += .25f; }), "animation keys participate");
+    check(differs([](RigProgram& p) { p.poses[0].weight += .25f; }), "pose layers participate");
+    check(differs([](RigProgram& p) { p.ik[0].chain.tolerance += .25f; }), "IK schedules participate");
+    check(differs([](RigProgram& p) { RigSpaceSwitch s; s.node = 7; s.spaces = {0, 4}; p.spaces.push_back(s); }), "space switches participate");
+    check(differs([](RigProgram& p) { p.geometry[0].source[0].x += .25f; }), "geometry vertices participate");
+    check(differs([](RigProgram& p) { p.geometry[0].morphs[0].weight += .25f; }), "morph targets participate");
+    check(differs([](RigProgram& p) { p.geometry[0].deformers.operators[0].amount += .25f; }), "deformers participate");
+    check(differs([](RigProgram& p) {
+              p.geometry[0].deformers.operators[0].path =
+                      std::make_shared<MotionPath>(MotionPath::line({0.f, 0.f, 0.f}, {1.f, 1.f, 1.f}));
+          }),
+          "deformer paths participate");
+    check(differs([](RigProgram& p) { p.weights[0].component += 1; }), "weight routes participate");
+    check(differs([](RigProgram& p) { p.secondaryFps += .25f; }), "secondary sampling participates");
+    check(rigProgramInputFingerprint(fingerprintProgram, 0, 300, 60.f) != input, "fps participates in the input fingerprint");
+    check(rigProgramInputFingerprint(fingerprintProgram, 0, 299, 30.f) != input, "last frame participates in the input fingerprint");
+    auto unsortedProgram = fingerprintProgram;
+    std::reverse(unsortedProgram.geometry.begin(), unsortedProgram.geometry.end());
+    check(rigProgramInputFingerprint(unsortedProgram, 0, 300, 30.f) == input,
+          "operator order is canonicalized by ID");
+    const RigProgramEvaluator unsortedEvaluator(unsortedProgram);
+    check(unsortedEvaluator.bakeInputFingerprint(0, 300, 30.f) == input,
+          "evaluator fingerprint uses the same canonical order");
 
     section("TestRigProgramLayerLowering");
     const auto raw = makeProgram().graph.compile().withoutConstraints();

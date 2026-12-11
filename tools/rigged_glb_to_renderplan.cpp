@@ -1140,13 +1140,14 @@ int main(int argc, char** argv) {
 
         // ── Bake ────────────────────────────────────────────────────────────
         int outputFrames = options.frames;
-        BakedRigProgram bake;
+        std::shared_ptr<const BakedRigProgram> bake;
         if (clips.size() == 1) {
-            bake = clips.front().evaluator->bake(0, options.frames - 1, fps);
+            bake = clips.front().evaluator->bakeShared(0, options.frames - 1, fps);
         } else {
-            bake = bakeSequence(clips, options.crossfade, fps, outputFrames);
+            bake = std::make_shared<BakedRigProgram>(
+                    bakeSequence(clips, options.crossfade, fps, outputFrames));
         }
-        if (bake.frames.size() != static_cast<std::size_t>(outputFrames))
+        if (bake->frames.size() != static_cast<std::size_t>(outputFrames))
             throw std::runtime_error("bake returned an unexpected frame count");
 
         // ── RenderPlan ────────────────────────────────────────────────────
@@ -1194,8 +1195,8 @@ int main(int argc, char** argv) {
         plan.layers.push_back(std::move(layer));
 
         chrononmotion::motion::applyRigGeometryBake(
-            plan.layers.front(), bake, deformed->id,
-            std::span<const std::uint32_t>(plan.layers.front().inline_mesh->indices), 0);
+                plan.layers.front(), *bake, deformed->id,
+                std::span<const std::uint32_t>(plan.layers.front().inline_mesh->indices), 0);
 
         if (const auto problem = chrononmotion::motion::renderPlanEmissionProblem(plan);
             !problem.empty())
@@ -1227,7 +1228,8 @@ int main(int argc, char** argv) {
         manifest["vertices"] = plan.layers.front().inline_mesh->vertices.size();
         manifest["indices"] = plan.layers.front().inline_mesh->indices.size();
         manifest["animation_samples"] = plan.layers.front().inline_mesh->animation.size();
-        manifest["bake_signature"] = bake.signature;
+        manifest["bake_signature"] = bake->signature;
+        manifest["bake_input_fingerprint"] = bake->inputFingerprint;
         if (faceResult) {
             const auto mapBytes = readBytes(options.faceMap);
             const auto cueBytes = readBytes(options.faceCues);
