@@ -195,6 +195,7 @@ if(CHRONON3D_INCLUDE_DIR)
     # RenderPlan's public headers use fmt formatting/validation APIs; resolve
     # them even in adapter builds that do not inherit C3D's vcpkg toolchain.
     find_package(fmt CONFIG REQUIRED) # boundary-guardrail: allowed — public C3D RenderPlan headers expose fmt in this offline adapter only.
+    find_package(nlohmann_json CONFIG REQUIRED) # boundary-guardrail: allowed — the optional RenderPlan lowering adapter's public header emits JSON; the core library stays dependency-free.
     get_filename_component(_chronon3d_calendar_root "${CHRONON3D_INCLUDE_DIR}" DIRECTORY)
     set(_chrononmotion_adapter_sources
         src/chrononmotion/motion/LightRigRenderPlan.cpp
@@ -222,7 +223,7 @@ if(CHRONON3D_INCLUDE_DIR)
             "${_chronon3d_calendar_root}/src/animations/temporal/temporal_samples.cpp")
     endif()
     add_library(chrononmotion_chronon3d_adapter STATIC ${_chrononmotion_adapter_sources})
-    target_link_libraries(chrononmotion_chronon3d_adapter PUBLIC chrononmotion fmt::fmt-header-only)
+    target_link_libraries(chrononmotion_chronon3d_adapter PUBLIC chrononmotion fmt::fmt-header-only nlohmann_json::nlohmann_json)
     target_include_directories(chrononmotion_chronon3d_adapter SYSTEM PUBLIC "${CHRONON3D_INCLUDE_DIR}")
     if(DEFINED CHRONON3D_DEPENDENCY_INCLUDE_DIR)
         target_include_directories(chrononmotion_chronon3d_adapter SYSTEM PUBLIC "${CHRONON3D_DEPENDENCY_INCLUDE_DIR}")
@@ -260,7 +261,7 @@ if(CHRONON3D_INCLUDE_DIR)
     chrononmotion_set_target_warnings(chrononmotion_plan_optical_studio)
 
     add_executable(chrononmotion_plan_optical_remake tools/plan_optical_remake.cpp)
-    target_include_directories(chrononmotion_plan_optical_remake PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/render/thirdparty/nlohmann)
+    target_link_libraries(chrononmotion_plan_optical_remake PRIVATE nlohmann_json::nlohmann_json)
     target_compile_features(chrononmotion_plan_optical_remake PRIVATE cxx_std_20)
     chrononmotion_set_target_warnings(chrononmotion_plan_optical_remake)
 
@@ -280,7 +281,7 @@ if(CHRONON3D_INCLUDE_DIR)
     # RenderPlan whose inline mesh carries the full baked animation, plus a
     # manifest. It is the only tool that consumes `applyRigGeometryBake`.
     add_executable(chrononmotion_character_plan tools/rigged_glb_to_renderplan.cpp)
-    target_link_libraries(chrononmotion_character_plan PRIVATE chrononmotion chrononmotion_chronon3d_adapter)
+    target_link_libraries(chrononmotion_character_plan PRIVATE chrononmotion chrononmotion_chronon3d_adapter nlohmann_json::nlohmann_json)
     target_compile_features(chrononmotion_character_plan PRIVATE cxx_std_20)
     chrononmotion_set_target_warnings(chrononmotion_character_plan)
 endif()
@@ -289,6 +290,9 @@ if(CHRONONMOTION_BUILD_BENCHMARKS)
     add_executable(chrononmotion_eval_bench bench/eval_bench.cpp)
     target_link_libraries(chrononmotion_eval_bench PRIVATE chrononmotion)
     target_compile_features(chrononmotion_eval_bench PRIVATE cxx_std_20)
+    add_executable(chrononmotion_rig_cache_bench bench/rig_cache_bench.cpp)
+    target_link_libraries(chrononmotion_rig_cache_bench PRIVATE chrononmotion)
+    target_compile_features(chrononmotion_rig_cache_bench PRIVATE cxx_std_20)
 endif()
 
 target_include_directories(chrononmotion PUBLIC
@@ -305,6 +309,8 @@ chrononmotion_set_target_warnings(chrononmotion)
 
 if(CHRONONMOTION_BUILD_TESTS)
     enable_testing()
+    find_package(nlohmann_json CONFIG REQUIRED) # boundary-guardrail: allowed — test fixtures/goldens parse JSON with the pinned package; core library stays dependency-free.
+    find_package(Threads REQUIRED) # boundary-guardrail: allowed — test binaries use std::thread to exercise the bake cache concurrency.
     add_executable(chrononmotion_rig tests/motion_rig.cpp)
     target_link_libraries(chrononmotion_rig PRIVATE chrononmotion)
     chrononmotion_set_target_warnings(chrononmotion_rig)
@@ -314,7 +320,7 @@ if(CHRONONMOTION_BUILD_TESTS)
     chrononmotion_set_target_warnings(chrononmotion_two_bone)
     add_test(NAME chrononmotion_two_bone COMMAND chrononmotion_two_bone)
     add_executable(chrononmotion_rig_program tests/motion_rig_program.cpp)
-    target_link_libraries(chrononmotion_rig_program PRIVATE chrononmotion)
+    target_link_libraries(chrononmotion_rig_program PRIVATE chrononmotion Threads::Threads)
     chrononmotion_set_target_warnings(chrononmotion_rig_program)
     add_test(NAME chrononmotion_rig_program COMMAND chrononmotion_rig_program)
     add_executable(chrononmotion_face_rig tests/motion_face_rig.cpp)
@@ -497,7 +503,7 @@ if(CHRONONMOTION_BUILD_TESTS)
     # modifier chain (loop/posterize/delay/link), the keyframed time remap, lens
     # data on the camera rig, mesh layers and the scene JSON export.
     add_executable(chrononmotion_authoring tests/motion_authoring.cpp)
-    target_link_libraries(chrononmotion_authoring PRIVATE chrononmotion)
+    target_link_libraries(chrononmotion_authoring PRIVATE chrononmotion nlohmann_json::nlohmann_json)
     if(CHRONON3D_INCLUDE_DIR)
         target_sources(chrononmotion_authoring PRIVATE tests/motion_authoring_renderplan.cpp)
         target_link_libraries(chrononmotion_authoring PRIVATE chrononmotion_chronon3d_adapter)
@@ -533,7 +539,7 @@ if(CHRONONMOTION_BUILD_TESTS)
     endforeach()
 
     add_executable(chrononmotion_geometry_showcase tests/motion_geometry_showcase.cpp)
-    target_link_libraries(chrononmotion_geometry_showcase PRIVATE chrononmotion)
+    target_link_libraries(chrononmotion_geometry_showcase PRIVATE chrononmotion nlohmann_json::nlohmann_json)
 
     add_executable(chrononmotion_geospatial
             tests/motion_geospatial.cpp
@@ -563,7 +569,7 @@ if(CHRONONMOTION_BUILD_TESTS)
             tests/motion_showcase.cpp
             tests/motion_showcase_cases.cpp
             tests/motion_showcase_internal.hpp)
-    target_link_libraries(chrononmotion-showcase PRIVATE chrononmotion)
+    target_link_libraries(chrononmotion-showcase PRIVATE chrononmotion nlohmann_json::nlohmann_json)
     target_compile_features(chrononmotion-showcase PRIVATE cxx_std_20)
     chrononmotion_set_target_warnings(chrononmotion-showcase)
     if(WIN32)
@@ -649,7 +655,7 @@ if(CHRONONMOTION_BUILD_TESTS)
         add_test(NAME chrononmotion_projection_parity COMMAND chrononmotion_projection_parity)
 
         add_executable(chrononmotion_camera_bake_roundtrip tests/motion_camera_bake_roundtrip.cpp)
-        target_link_libraries(chrononmotion_camera_bake_roundtrip PRIVATE chrononmotion_chronon3d_adapter)
+        target_link_libraries(chrononmotion_camera_bake_roundtrip PRIVATE chrononmotion_chronon3d_adapter nlohmann_json::nlohmann_json)
         chrononmotion_set_target_warnings(chrononmotion_camera_bake_roundtrip)
         add_test(NAME chrononmotion_camera_bake_roundtrip COMMAND chrononmotion_camera_bake_roundtrip)
 

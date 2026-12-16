@@ -20,6 +20,9 @@ jobs:
       - name: Verify same-SHA checkout
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y nlohmann-json3-dev
+
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
 
@@ -36,11 +39,10 @@ jobs:
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
 
   interop-adapter:
-    # Best-effort RenderPlan interop lane: builds the optional Chronon3D
-    # adapter (RenderPlanLowering) against the sibling checkout and runs the
-    # adapter parity gates (easing/projection/camera-bake round-trips). If the
-    # sibling is unreachable (private or offline), the lane reports a skip
-    # instead of failing: the full producer-to-consumer proof
+    # RenderPlan interop lane: builds the optional Chronon3D adapter
+    # (RenderPlanLowering) against an immutable sibling checkout and runs the
+    # adapter parity gates. A skip is not a certificate: the sibling checkout is
+    # pinned and fail-closed. The full producer-to-consumer proof
     # (tools/check_render_plan_consumer_canary.sh, needs chronon3d_cli +
     # ffmpeg) stays a host-held gate. See docs/SCOPE_CLOSEOUT.md.
     name: interop-adapter
@@ -48,34 +50,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install GLM and fmt (Chronon3D header dependencies)
-        # The RenderPlan adapter enables a find_package(fmt) path in
-        # CMakeLists.txt; without libfmt-dev the configure step fails before
-        # the adapter parity gates can run.
-        run: sudo apt-get update && sudo apt-get install -y libglm-dev libfmt-dev
+      - name: Install GLM, fmt and nlohmann_json (Chronon3D/adapter dependencies)
+        # The RenderPlan adapter and its JSON public header need these packages;
+        # without them configure fails before the adapter parity gates can run.
+        run: sudo apt-get update && sudo apt-get install -y libglm-dev libfmt-dev nlohmann-json3-dev
 
-      - name: Check out sibling Chronon3D (best effort)
-        id: sibling
-        run: |
-          if git clone --depth 1 https://github.com/Marcuss-ops/Chronon3d.git "$GITHUB_WORKSPACE/../Chronon3d"; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Sibling Chronon3D unavailable; interop lane skipped."
-          fi
+      - name: Check out pinned sibling Chronon3D
+        uses: actions/checkout@v4
+        with:
+          repository: Marcuss-ops/Chronon3d
+          ref: d7c4ff1489684e6c1edd604a74ffc26670612f97
+          path: sibling/Chronon3d
+          token: ${{ secrets.CATALOG_SUBMODULES_TOKEN || github.token }}
 
       - name: Configure with adapter
-        if: steps.sibling.outputs.present == 'true'
-        run: cmake --preset dev -DCHRONON3D_INCLUDE_DIR="$GITHUB_WORKSPACE/../Chronon3d/include"
+        run: cmake --preset dev -DCHRONON3D_INCLUDE_DIR="$GITHUB_WORKSPACE/sibling/Chronon3d/include"
 
       - name: Build
-        if: steps.sibling.outputs.present == 'true'
         run: cmake --build --preset dev
 
-      - name: Test (adapter parity gates included)
-        if: steps.sibling.outputs.present == 'true'
-        run: ctest --preset dev --output-on-failure -R 'authoring|parity|canary|renderplan|bridge|geospatial|rig_pipeline'
-
       - name: Test (full suite with adapter)
-        if: steps.sibling.outputs.present == 'true'
-        run: ctest --preset dev --output-on-failure
+        run: ctest --preset dev --output-on-failure --no-tests=error

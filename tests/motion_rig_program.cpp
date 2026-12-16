@@ -5,6 +5,8 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 using namespace chrononmotion;
 using namespace chrononmotion::motion;
@@ -158,6 +160,205 @@ int main() {
     const RigProgramEvaluator unsortedEvaluator(unsortedProgram);
     check(unsortedEvaluator.bakeInputFingerprint(0, 300, 30.f) == input,
           "evaluator fingerprint uses the same canonical order");
+
+    section("TestRigProgramBakeRangeValidationTableDriven");
+    {
+        auto rangeProgram = makeProgram();
+        const RigProgramEvaluator fresh(rangeProgram);
+        struct BadRange { int first; int last; float fps; const char* label; };
+        const BadRange badRanges[] = {
+            {-1, 10, 30.f, "negative first frame rejected"},
+            {10, 9, 30.f, "reversed frame range rejected"},
+            {0, std::numeric_limits<int>::max(), 30.f, "INT_MAX last frame rejected"},
+            {0, 10, 0.f, "zero fps rejected"},
+            {0, 10, -30.f, "negative fps rejected"},
+            {0, 10, std::numeric_limits<float>::quiet_NaN(), "NaN fps rejected"},
+            {0, 10, std::numeric_limits<float>::infinity(), "infinite fps rejected"},
+        };
+        for (const auto& bad : badRanges) {
+            rejects([&] { (void) rigProgramInputFingerprint(rangeProgram, bad.first, bad.last, bad.fps); }, bad.label);
+            rejects([&] { (void) fresh.bakeInputFingerprint(bad.first, bad.last, bad.fps); }, bad.label);
+            rejects([&] { (void) fresh.bakeShared(bad.first, bad.last, bad.fps); }, bad.label);
+        }
+        check(fresh.bakeCacheStats().hits == 0 && fresh.bakeCacheStats().misses == 0,
+              "rejected bake ranges never touch the cache");
+    }
+
+    section("TestRigProgramFingerprintAllInputsTableDriven");
+    {
+        auto fingerprintBaseProgram = makeProgram();
+        const auto base = rigProgramInputFingerprint(fingerprintBaseProgram, 0, 60, 30.f);
+        struct Field { const char* label; void (*mutate)(RigProgram&); };
+        const Field fields[] = {
+            {"node id participates", [](RigProgram& p) { p.graph.nodes[0].id += 10; }},
+            {"node parent participates", [](RigProgram& p) { p.graph.nodes[1].parent = 2; }},
+            {"node kind participates", [](RigProgram& p) { p.graph.nodes[0].kind = RigNodeKind::Controller; }},
+            {"node bind position participates", [](RigProgram& p) { p.graph.nodes[0].bind.position.x += .25f; }},
+            {"node bind anchor participates", [](RigProgram& p) { p.graph.nodes[0].bind.anchor.x += .25f; }},
+            {"node bind scale participates", [](RigProgram& p) { p.graph.nodes[0].bind.scale.x += .25f; }},
+            {"node bind rotation participates", [](RigProgram& p) { p.graph.nodes[0].bind.rotation.x += .25f; }},
+            {"node bind orientation participates", [](RigProgram& p) { p.graph.nodes[0].bind.orientation.x += .25f; }},
+            {"node bind opacity participates", [](RigProgram& p) { p.graph.nodes[0].bind.opacity += .25f; }},
+            {"node rest anchor participates", [](RigProgram& p) { p.graph.nodes[0].rest.anchor.x += .25f; }},
+            {"node rest rotation participates", [](RigProgram& p) { p.graph.nodes[0].rest.rotation.x += .25f; }},
+            {"node rest opacity participates", [](RigProgram& p) { p.graph.nodes[0].rest.opacity += .25f; }},
+            {"node length participates", [](RigProgram& p) { p.graph.nodes[0].length += .25f; }},
+            {"node primary axis participates", [](RigProgram& p) { p.graph.nodes[0].primaryAxis.x += .25f; }},
+            {"node dependencies participate", [](RigProgram& p) { p.graph.nodes[0].dependencies.push_back(2); }},
+            {"node layer id participates", [](RigProgram& p) { p.graph.nodes[0].layerId += 1; }},
+            {"constraint kind participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].kind = ConstraintKind::DampedAim; }},
+            {"constraint target participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].targetId += 1; }},
+            {"constraint path participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].path = std::make_shared<MotionPath>(MotionPath::line({0.f, 0.f, 0.f}, {1.f, 0.f, 0.f})); }},
+            {"constraint axis participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].axis.x += .25f; }},
+            {"constraint distance participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].distance += .25f; }},
+            {"constraint progress participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].progress += .25f; }},
+            {"constraint orientToPath participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].orientToPath = !p.graph.nodes[6].constraints[0].orientToPath; }},
+            {"constraint minimum participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].minimum.x += .25f; }},
+            {"constraint maximum participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].maximum.x += .25f; }},
+            {"constraint rest length participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].restLength += .25f; }},
+            {"constraint damping participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].damping += .25f; }},
+            {"constraint roll participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].roll += .25f; }},
+            {"constraint surface normal participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].surfaceNormal.x += .25f; }},
+            {"constraint surface offset participates", [](RigProgram& p) { p.graph.nodes[6].constraints[0].surfaceOffset.x += .25f; }},
+            {"constraint amount track participates", [](RigProgram& p) { auto track = std::make_shared<Track<float>>(); track->add(0.f, .5f); p.graph.nodes[6].constraints[0].amountTrack = track; }},
+            {"driver controller id participates", [](RigProgram& p) { p.drivers.controllers[0].id += 1; }},
+            {"driver controller kind participates", [](RigProgram& p) { p.drivers.controllers[0].kind = RigControllerKind::Joystick2D; }},
+            {"driver controller neutral participates", [](RigProgram& p) { p.drivers.controllers[0].neutral.x += .25f; }},
+            {"driver controller minimum participates", [](RigProgram& p) { p.drivers.controllers[0].minimum.x -= .25f; }},
+            {"driver node id participates", [](RigProgram& p) { p.drivers.nodes[0].id += 1; }},
+            {"driver node kind participates", [](RigProgram& p) { p.drivers.nodes[0].kind = RigDriverKind::Time; }},
+            {"driver node input participates", [](RigProgram& p) { p.drivers.nodes[0].inputs[0] = 2; }},
+            {"driver node controller participates", [](RigProgram& p) { p.drivers.nodes[0].controller = 6; }},
+            {"driver node component participates", [](RigProgram& p) { p.drivers.nodes[0].component += 1; }},
+            {"driver node first participates", [](RigProgram& p) { p.drivers.nodes[0].first = 7; }},
+            {"driver node second participates", [](RigProgram& p) { p.drivers.nodes[0].second = 4; }},
+            {"driver node value participates", [](RigProgram& p) { p.drivers.nodes[0].value += .25f; }},
+            {"driver node inMin participates", [](RigProgram& p) { p.drivers.nodes[0].inMin += .25f; }},
+            {"driver node inMax participates", [](RigProgram& p) { p.drivers.nodes[0].inMax += .25f; }},
+            {"driver node outMin participates", [](RigProgram& p) { p.drivers.nodes[0].outMin += .25f; }},
+            {"driver node outMax participates", [](RigProgram& p) { p.drivers.nodes[0].outMax += .25f; }},
+            {"driver node seed participates", [](RigProgram& p) { p.drivers.nodes[0].seed += 1; }},
+            {"driver output driver participates", [](RigProgram& p) { p.drivers.outputs[0].driver += 1; }},
+            {"driver output target participates", [](RigProgram& p) { p.drivers.outputs[0].target += 1; }},
+            {"driver output property participates", [](RigProgram& p) { p.drivers.outputs[0].property = RigDrivenProperty::Rotation; }},
+            {"driver output component participates", [](RigProgram& p) { p.drivers.outputs[0].component += 1; }},
+            {"animation anchor track participates", [](RigProgram& p) { p.animation[0].tracks.anchor.add(1.f, {0.f, 0.f, 0.f}); }},
+            {"animation rotation track participates", [](RigProgram& p) { p.animation[0].tracks.rotation.add(1.f, {0.f, .25f, 0.f}); }},
+            {"animation scale track participates", [](RigProgram& p) { p.animation[0].tracks.scale.add(1.f, {1.f, 1.f, 1.f}); }},
+            {"animation orientation track participates", [](RigProgram& p) { p.animation[0].tracks.orientation.add(1.f, Quaternion{}); }},
+            {"animation opacity track participates", [](RigProgram& p) { p.animation[0].tracks.opacity.add(1.f, .5f); }},
+            {"animation key time participates", [](RigProgram& p) { p.animation[0].tracks.position.keys()[0].time += .01f; }},
+            {"animation key discrete flag participates", [](RigProgram& p) { p.animation[0].tracks.position.keys()[0].discrete = true; }},
+            {"animation key cubicSpline flag participates", [](RigProgram& p) { p.animation[0].tracks.position.keys()[0].cubicSpline = true; }},
+            {"animation key in tangent participates", [](RigProgram& p) { auto& key = p.animation[0].tracks.position.keys()[0]; key.cubicSpline = true; key.inTangent = {.25f, 0.f, 0.f}; }},
+            {"animation key out tangent participates", [](RigProgram& p) { auto& key = p.animation[0].tracks.position.keys()[0]; key.cubicSpline = true; key.outTangent = {.25f, 0.f, 0.f}; }},
+            {"space node participates", [](RigProgram& p) { RigSpaceSwitch s; s.node = 4; s.spaces = {0, 4}; p.spaces.push_back(s); }},
+            {"space preserves world transform flag participates", [](RigProgram& p) { RigSpaceSwitch s; s.node = 4; s.spaces = {0, 4}; s.preserveWorldTransform = false; p.spaces.push_back(s); }},
+            {"space switch point participates", [](RigProgram& p) { RigSpaceSwitch s; s.node = 4; s.spaces = {0, 4}; s.switches = {{1.f, 1}}; p.spaces.push_back(s); }},
+            {"pose value participates", [](RigProgram& p) { p.poses[0].pose[0].local.position.x += .25f; }},
+            {"pose value id participates", [](RigProgram& p) { p.poses[0].pose[0].id += 1; }},
+            {"pose mode participates", [](RigProgram& p) { p.poses[0].mode = RigPoseBlendMode::Additive; }},
+            {"pose mask participates", [](RigProgram& p) { p.poses[0].mask.push_back(4); }},
+            {"ik joint list participates", [](RigProgram& p) { p.ik[0].chain.joints.push_back(4); }},
+            {"ik target participates", [](RigProgram& p) { p.ik[0].chain.target.x += .25f; }},
+            {"ik pole participates", [](RigProgram& p) { p.ik[0].chain.pole.x += .25f; }},
+            {"ik amount participates", [](RigProgram& p) { p.ik[0].chain.amount += .25f; }},
+            {"ik iterations participate", [](RigProgram& p) { p.ik[0].chain.iterations += 1; }},
+            {"ik solver participates", [](RigProgram& p) { p.ik[0].chain.solver = RigIKSolverKind::TwoBone; }},
+            {"ik twist participates", [](RigProgram& p) { p.ik[0].chain.twist += .25f; }},
+            {"ik min mid angle participates", [](RigProgram& p) { p.ik[0].chain.minMidAngle += .25f; }},
+            {"ik max mid angle participates", [](RigProgram& p) { p.ik[0].chain.maxMidAngle += .25f; }},
+            {"ik target node participates", [](RigProgram& p) { p.ik[0].targetNode += 1; }},
+            {"ik pole node participates", [](RigProgram& p) { p.ik[0].poleNode += 1; }},
+            {"ik target track participates", [](RigProgram& p) { p.ik[0].target.add(0.f, {1.f, 2.f, 0.f}); }},
+            {"ik pole track participates", [](RigProgram& p) { p.ik[0].pole.add(0.f, {0.f, 0.f, 4.f}); }},
+            {"ik amount track participates", [](RigProgram& p) { p.ik[0].amount.add(0.f, .5f); }},
+            {"geometry rigid node participates", [](RigProgram& p) { p.geometry[0].rigidNode = 2; }},
+            {"geometry source normals participate", [](RigProgram& p) { p.geometry[0].sourceNormals.push_back({0.f, 0.f, 1.f}); }},
+            {"geometry morph positions participate", [](RigProgram& p) { p.geometry[0].morphs[0].positions[0].x += .25f; }},
+            {"geometry morph normals participate", [](RigProgram& p) { p.geometry[0].morphs[0].normals.push_back({0.f, 0.f, 1.f}); }},
+            {"geometry morph tracks participate", [](RigProgram& p) { Track<float> track; track.add(0.f, .5f); p.geometry[0].morphTracks.push_back(track); }},
+            {"geometry skin joints participate", [](RigProgram& p) { p.geometry[1].skin[0].joints[0] += 1; }},
+            {"geometry skin weights participate", [](RigProgram& p) { p.geometry[1].skin[0].weights[0] += .25f; }},
+            {"geometry inverse binds participate", [](RigProgram& p) { RigSkinMatrixBinding bind; bind.joint = 1; p.geometry[1].inverseBinds.push_back(bind); }},
+            {"geometry indices participate", [](RigProgram& p) { p.geometry[0].indices.push_back(2); }},
+            {"deformer kind participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].kind = RigDeformerKind::Bend; }},
+            {"deformer strength participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].strength += .25f; }},
+            {"deformer wavelength participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].wavelength += .25f; }},
+            {"deformer phase participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].phase += .25f; }},
+            {"deformer origin participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].origin.x += .25f; }},
+            {"deformer seed participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].seed += 1; }},
+            {"deformer lattice columns participate", [](RigProgram& p) { p.geometry[0].deformers.operators[0].lattice.columns += 1; }},
+            {"deformer lattice rows participate", [](RigProgram& p) { p.geometry[0].deformers.operators[0].lattice.rows += 1; }},
+            {"deformer lattice minimum participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].lattice.minimum.x -= .25f; }},
+            {"deformer lattice maximum participates", [](RigProgram& p) { p.geometry[0].deformers.operators[0].lattice.maximum.x += .25f; }},
+            {"deformer lattice offsets participate", [](RigProgram& p) { p.geometry[0].deformers.operators[0].lattice.offsets.push_back({.25f, 0.f, 0.f}); }},
+            {"deformer pin kind participates", [](RigProgram& p) { RigPin pin; pin.kind = RigPinKind::Rotation; p.geometry[0].deformers.operators[0].pins.push_back(pin); }},
+            {"deformer pin rest participates", [](RigProgram& p) { RigPin pin; pin.rest.x = .25f; p.geometry[0].deformers.operators[0].pins.push_back(pin); }},
+            {"deformer pin target participates", [](RigProgram& p) { RigPin pin; pin.target.x = .25f; p.geometry[0].deformers.operators[0].pins.push_back(pin); }},
+            {"deformer pin rotation participates", [](RigProgram& p) { RigPin pin; pin.rotation.x = .25f; p.geometry[0].deformers.operators[0].pins.push_back(pin); }},
+            {"deformer pin scale participates", [](RigProgram& p) { RigPin pin; pin.scale.x += .25f; p.geometry[0].deformers.operators[0].pins.push_back(pin); }},
+            {"deformer pin radius participates", [](RigProgram& p) { RigPin pin; pin.radius += .25f; p.geometry[0].deformers.operators[0].pins.push_back(pin); }},
+            {"deformer pin weight participates", [](RigProgram& p) { RigPin pin; pin.weight += .25f; p.geometry[0].deformers.operators[0].pins.push_back(pin); }},
+            {"weight source participates", [](RigProgram& p) { p.weights[0].source += 1; }},
+            {"weight kind participates", [](RigProgram& p) { p.weights[0].kind = RigWeightKind::Pose; }},
+            {"weight target participates", [](RigProgram& p) { p.weights[0].target += 1; }},
+            {"secondary first frame participates", [](RigProgram& p) { p.secondaryFirstFrame += 1; }},
+            {"secondary sample participates", [](RigProgram& p) { p.secondary.push_back(RigPose{{1, Transform{}}}); }},
+        };
+        for (const auto& field : fields) {
+            auto copy = fingerprintBaseProgram;
+            field.mutate(copy);
+            check(rigProgramInputFingerprint(copy, 0, 60, 30.f) != base, field.label);
+        }
+        check(rigProgramInputFingerprint(fingerprintBaseProgram, 1, 60, 30.f) != base,
+              "first frame participates in the input fingerprint");
+    }
+
+    section("TestRigProgramBakeCacheEvictionAndConcurrency");
+    {
+        auto cacheProgram = makeProgram();
+        const RigProgramEvaluator cacheEvaluator(cacheProgram);
+        cacheEvaluator.clearBakeCache();
+        const auto rangeA1 = cacheEvaluator.bakeShared(0, 10, 30.f);
+        const auto rangeB = cacheEvaluator.bakeShared(0, 11, 30.f);
+        const auto rangeA2 = cacheEvaluator.bakeShared(0, 10, 30.f);
+        auto cacheStats = cacheEvaluator.bakeCacheStats();
+        check(cacheStats.misses == 3 && cacheStats.hits == 0, "single-entry cache evicts the previous input");
+        check(rangeA1->signature == rangeA2->signature && rangeA1->inputFingerprint == rangeA2->inputFingerprint,
+              "evicted input recomputes the same signature and fingerprint");
+        const auto rangeA3 = cacheEvaluator.bakeShared(0, 10, 30.f);
+        cacheStats = cacheEvaluator.bakeCacheStats();
+        check(cacheStats.hits == 1 && rangeA2.get() == rangeA3.get(), "repeated input hits the retained entry");
+        check(rangeB->inputFingerprint != rangeA1->inputFingerprint, "eviction keeps fingerprints distinct");
+
+        cacheEvaluator.clearBakeCache();
+        constexpr int threads = 8;
+        constexpr int callsPerThread = 2;
+        std::vector<const BakedRigProgram*> pointers(threads, nullptr);
+        std::vector<std::uint64_t> signatures(threads, 0);
+        std::vector<std::thread> workers;
+        for (int t = 0; t < threads; ++t) {
+            workers.emplace_back([&, t] {
+                for (int call = 0; call < callsPerThread; ++call) {
+                    const auto result = cacheEvaluator.bakeShared(0, 30, 30.f);
+                    pointers[static_cast<std::size_t>(t)] = result.get();
+                    signatures[static_cast<std::size_t>(t)] = result->signature;
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        cacheStats = cacheEvaluator.bakeCacheStats();
+        check(cacheStats.misses == 1 && cacheStats.hits == threads * callsPerThread - 1,
+              "concurrent identical bakes serialize to one miss and hits");
+        for (int t = 0; t < threads; ++t) {
+            check(pointers[static_cast<std::size_t>(t)] == pointers[0], "concurrent callers share one immutable bake");
+            check(signatures[static_cast<std::size_t>(t)] == signatures[0], "concurrent signatures agree bit-for-bit");
+        }
+        cacheEvaluator.clearBakeCache();
+        cacheStats = cacheEvaluator.bakeCacheStats();
+        check(cacheStats.hits == 0 && cacheStats.misses == 0, "clear resets cache statistics");
+    }
 
     section("TestRigProgramLayerLowering");
     const auto raw = makeProgram().graph.compile().withoutConstraints();

@@ -60,6 +60,11 @@ namespace chrononmotion::motion {
             for (std::size_t i = 0; i < evaluation.ids.size(); ++i) pose.push_back({evaluation.ids[i], evaluation.local[i]});
             return pose;
         }
+        void validateBakeRange(int firstFrame, int lastFrame, float fps) {
+            if (firstFrame < 0 || lastFrame < firstFrame || !std::isfinite(fps) || fps <= 0.f ||
+                lastFrame == std::numeric_limits<int>::max())
+                throw std::invalid_argument("RigProgram: invalid bake range");
+        }
         struct Hash {
             std::uint64_t value{14695981039346656037ULL};
             void integer(std::uint64_t x) {
@@ -380,6 +385,7 @@ namespace chrononmotion::motion {
 
     std::uint64_t rigProgramInputFingerprint(const RigProgram& program,
                                              int firstFrame, int lastFrame, float fps) {
+        validateBakeRange(firstFrame, lastFrame, fps);
         Hash hash;
         hash.integer(static_cast<std::uint64_t>(firstFrame));
         hash.integer(static_cast<std::uint64_t>(lastFrame));
@@ -630,13 +636,11 @@ namespace chrononmotion::motion {
 
     std::shared_ptr<const BakedRigProgram> RigProgramEvaluator::bakeShared(
             int firstFrame, int lastFrame, float fps) const {
-        if (firstFrame < 0 || lastFrame < firstFrame || !std::isfinite(fps) || fps <= 0.f)
-            throw std::invalid_argument("RigProgram: invalid bake range");
+        validateBakeRange(firstFrame, lastFrame, fps);
         const auto count = static_cast<std::uint64_t>(lastFrame) - firstFrame + 1;
         std::size_t samples = raw_.nodes().size();
         for (const auto& geometry : program_.geometry) samples += geometry.source.size();
-        if (count > sampleBudget / std::max<std::size_t>(1, samples) ||
-            lastFrame == std::numeric_limits<int>::max())
+        if (count > sampleBudget / std::max<std::size_t>(1, samples))
             throw std::invalid_argument("RigProgram: bake sample budget exceeded");
         const auto fingerprint = rigProgramInputFingerprint(program_, firstFrame, lastFrame, fps);
         auto& cache = *bakeCache_;

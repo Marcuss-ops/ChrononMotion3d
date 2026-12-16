@@ -97,8 +97,10 @@ namespace chrononmotion::motion {
         [[nodiscard]] RigProgramFrame evaluate(int frame, float fps,
                                                std::span<const RigControllerValue> controls = {}) const;
         [[nodiscard]] BakedRigProgram bake(int firstFrame, int lastFrame, float fps) const;
-        // Cache-aware variant. The returned bake is immutable and shared: a
-        // repeated call with the same input fingerprint evaluates no frame.
+        // Cache-aware variant with a bounded single-entry cache (the most
+        // recent bake only; any different input evicts it). The returned bake
+        // is immutable and shared: a repeated call with the same input
+        // fingerprint evaluates no frame.
         [[nodiscard]] std::shared_ptr<const BakedRigProgram> bakeShared(
                 int firstFrame, int lastFrame, float fps) const;
         [[nodiscard]] std::uint64_t bakeInputFingerprint(
@@ -126,7 +128,8 @@ namespace chrononmotion::motion {
     // Stable identity of every input that can change RigProgramEvaluator::bake().
     // It hashes the complete program (graph, constraints, drivers, animation,
     // spaces, poses, IK, geometry, deformers, weights, secondary samples) plus
-    // the inclusive frame range and fps.
+    // the inclusive frame range and fps. Non-finite fps, fps <= 0, negative or
+    // reversed ranges and an INT_MAX last frame are rejected.
     [[nodiscard]] std::uint64_t rigProgramInputFingerprint(
             const RigProgram& program, int firstFrame, int lastFrame, float fps);
 

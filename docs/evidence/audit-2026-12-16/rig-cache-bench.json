@@ -1,0 +1,12 @@
+{
+  "frames": 300,
+  "repetitions": 10,
+  "cold_ms": 10.699,
+  "warm_ms": 0.018,
+  "hits": 10,
+  "misses": 1,
+  "hit_rate": 0.909,
+  "result_bytes": 76832,
+  "signature": 4654921408184019066,
+  "input_fingerprint": 9049315196487696346
+}
